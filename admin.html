@@ -184,35 +184,44 @@ async function call(path, q) {
     return res.json();
   }
 }
-// GoatCounter files countries, devices, browsers and languages by whole UTC day, so every card here counts
-// whole UTC days too; otherwise "Today" in the totals and in those cards would cover different hours
+// Days run midnight to midnight Mountain Time (Denver, with daylight saving). Totals, the chart, features,
+// churches and referrers come from GoatCounter's hourly counts, so they match Mountain days exactly.
+// Countries, regions, screen sizes, browsers, systems and languages are only filed by whole UTC day,
+// so those cards use the UTC dates with the same names (each one runs 5 PM to 5 PM Mountain, 6 PM in summer).
+const HOME_TZ = 'America/Denver';
 const ymd = (t) => new Date(t).toISOString().slice(0, 10);
 const iso = (t) => new Date(t).toISOString().replace(/\.\d+Z$/, 'Z');
-function days_() {  // first and last UTC day shown, as YYYY-MM-DD
+const offsetIn = (zone, t) => {  // minutes ahead of UTC in that zone at time t
+  try { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: zone || 'UTC', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(t).map((x) => [x.type, x.value]));
+    return (Date.UTC(+p.year, p.month - 1, +p.day, +p.hour, +p.minute) - Math.floor(t / 6e4) * 6e4) / 6e4; } catch (e) { return 0; }
+};
+const homeYmd = (t) => ymd(t + offsetIn(HOME_TZ, t) * 6e4);  // the Mountain date at time t
+const homeMidnight = (d) => {  // the moment Mountain date d begins
+  const t0 = Date.parse(d + 'T00:00:00Z'); let t = t0 - offsetIn(HOME_TZ, t0) * 6e4;
+  return t0 - offsetIn(HOME_TZ, t) * 6e4;
+};
+const addDays = (d, n) => ymd(Date.parse(d + 'T00:00:00Z') + n * 864e5);
+function days_() {  // first and last Mountain day shown, as YYYY-MM-DD
   if (pick) return [pick, pick];
-  const today = Date.UTC(...ymd(Date.now()).split('-').map((x, k) => +x - (k === 1)));
-  return [ymd(today - (days - 1) * 864e5), ymd(today)];
+  const today = homeYmd(Date.now());
+  return [addDays(today, -(days - 1)), today];
 }
-function range() {  // for the hourly counts: UTC midnight to UTC midnight
+function range() {  // for the hourly counts: Mountain midnight to Mountain midnight
   const [a, b] = days_();
-  return { start: a + 'T00:00:00Z', end: iso(Date.parse(b + 'T00:00:00Z') + 864e5) };
+  return { start: iso(homeMidnight(a)), end: iso(homeMidnight(addDays(b, 1))) };
 }
 function dayRange() {  // for the cards GoatCounter keeps by day: noon UTC names the same date in any account time zone
   const [a, b] = days_();
   return { start: a + 'T12:00:00Z', end: b + 'T13:00:00Z' };
 }
-// GoatCounter groups the daily chart by the account's time zone; this regroups it by UTC day
+// GoatCounter groups the daily chart by the account's time zone; this regroups its hours by Mountain day
 let tz = '';
-const tzOffset = (t) => {  // minutes ahead of UTC in the account's zone at time t
-  try { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz || 'UTC', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(t).map((x) => [x.type, x.value]));
-    return (Date.UTC(+p.year, p.month - 1, +p.day, +p.hour, +p.minute) - Math.floor(t / 6e4) * 6e4) / 6e4; } catch (e) { return 0; }
-};
-function utcDays(stats) {
+function homeDays(stats) {
   const [a, b] = days_(), out = new Map();
-  for (let t = Date.parse(a + 'T00:00:00Z'); t <= Date.parse(b + 'T00:00:00Z'); t += 864e5) out.set(ymd(t), 0);
+  for (let d = a; d <= b; d = addDays(d, 1)) out.set(d, 0);
   for (const s of stats) {
     if (!Array.isArray(s.hourly)) { if (out.has(s.day)) out.set(s.day, out.get(s.day) + (s.daily || 0)); continue; }
-    s.hourly.forEach((n, h) => { const local = Date.parse(s.day + 'T00:00:00Z') + h * 36e5, d = ymd(local - tzOffset(local) * 6e4); if (out.has(d)) out.set(d, out.get(d) + (n || 0)); });
+    s.hourly.forEach((n, h) => { const local = Date.parse(s.day + 'T00:00:00Z') + h * 36e5, d = homeYmd(local - offsetIn(tz, local) * 6e4); if (out.has(d)) out.set(d, out.get(d) + (n || 0)); });
   }
   return [...out].map(([day, daily]) => ({ day, daily }));
 }
@@ -404,7 +413,7 @@ async function load() {
     if (my !== run) return;
     const ev = hits.filter((h) => h.event), byPrefix = (p) => ev.filter((h) => h.path.startsWith(p));
     $('dash').hidden = false; $('foot').hidden = false; $('ranges').hidden = false; $('setup').hidden = true;  // shown first so the chart can measure itself
-    const perDay = utcDays(total.stats || []);
+    const perDay = homeDays(total.stats || []);
     tiles(total, perDay, ev.reduce((a, h) => a + h.count, 0));
     $('dailyTitle').textContent = pick ? 'Visitors on ' + dayName(pick) : days === 1 ? 'Visitors Today' : 'Visitors per Day';
     $('dailyHint').hidden = !!pick || days === 1;
@@ -431,8 +440,8 @@ async function load() {
       if (my !== run) return;
     }
     rank($('regions'), regions);
-    const t = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }), mid = Date.parse(ymd(Date.now()) + 'T00:00:00Z');
-    $('updated').textContent = 'Updated ' + t(Date.now()) + ' · Each day runs midnight to midnight UTC, the way GoatCounter files it' + (new Date(mid).getTimezoneOffset() ? ` (${t(mid)} to ${t(mid)} your time)` : '') + '.';
+    const t = (ms) => new Date(ms).toLocaleTimeString('en-US', { timeZone: HOME_TZ, hour: 'numeric', minute: '2-digit' }), utcMid = Date.parse(ymd(Date.now()) + 'T00:00:00Z');
+    $('updated').textContent = 'Updated ' + t(Date.now()) + ' Mountain Time · Each day runs midnight to midnight Mountain Time. Countries, regions, screen sizes, browsers, systems and languages are filed by GoatCounter in whole UTC days, so those cards run ' + t(utcMid) + ' to ' + t(utcMid) + ' Mountain Time.';
   } catch (e) {
     if (my !== run) return;
     console.error('GoatCounter', e.status || '', e.message, e.detail || '');
