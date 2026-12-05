@@ -170,7 +170,7 @@ const code = () => store.get(CODE) || DEFAULT_CODE;
 const base = () => 'https://' + code() + '.goatcounter.com';
 
 // GoatCounter allows 4 API calls a second, and its "too many" answer can't be read by the page (it shows as
-// "Failed to fetch"). So calls go out at most 2 at a time and 3 in any 1.2 seconds, and if one is turned away
+// "Failed to fetch"). So calls go out at most 3 in any 1.2 seconds, and if one is turned away
 // every call pauses for a moment before it is tried again. Pointing at a chart day jumps the line ('hi'); fetching other days ahead of time waits for the rest ('bg').
 const sent = [], lanes = { hi: [], mid: [], bg: [] };
 let pumpT = 0, busy = 0, holdUntil = 0;
@@ -178,7 +178,7 @@ function pump() {
   clearTimeout(pumpT);
   for (;;) {
     const lane = lanes.hi.length ? lanes.hi : lanes.mid.length ? lanes.mid : lanes.bg;
-    if (!lane.length || busy >= 2) return;
+    if (!lane.length || busy >= 3) return;
     const now = Date.now();
     if (now < holdUntil) { pumpT = setTimeout(pump, holdUntil - now + 5); return; }
     while (sent.length && now - sent[0] >= 1200) sent.shift();
@@ -195,14 +195,16 @@ const cacheAll = () => { if (!saved) { try { saved = JSON.parse(store.get(CACHE)
 let saveT = 0;
 function remember(u, j) {
   const c = cacheAll(); c[u] = { t: Date.now(), j };
-  clearTimeout(saveT); saveT = setTimeout(() => {
+  if (!saveT) saveT = setTimeout(() => {  // write at most every 300 ms, but never put it off while answers keep coming
+    saveT = 0;
     const keys = Object.keys(c).sort((a, b) => c[b].t - c[a].t);
     keys.slice(150).forEach((k) => delete c[k]);
     for (let n = Math.min(keys.length, 150); n > 0; n = Math.floor(n * 0.7)) {  // if the browser's storage is full, drop the oldest and try again
       try { localStorage.setItem(CACHE, JSON.stringify(c)); return; } catch (e) { keys.slice(Math.floor(n * 0.7)).forEach((k) => delete c[k]); }
     }
-  }, 500);
+  }, 300);
 }
+addEventListener('pagehide', () => { if (saveT) { clearTimeout(saveT); saveT = 0; try { localStorage.setItem(CACHE, JSON.stringify(cacheAll())); } catch (e) {} } });
 const apiUrl = (path, q) => {
   const u = new URL(base() + '/api/v0/' + path);
   for (const [k, v] of Object.entries(q)) (Array.isArray(v) ? v : [v]).forEach((x) => u.searchParams.append(k, x));
@@ -431,7 +433,7 @@ function daily(stats) {
     place(k);
   };
   const show = (k) => {
-    cur = k;
+    cur = k; openDay = k < 0 ? '' : pts[k].day;
     svg.querySelectorAll('path.b').forEach((b) => b.setAttribute('fill', +b.dataset.k === k ? 'var(--gold-soft)' : 'var(--bar)'));
     if (k < 0) { tip.hidden = true; return; }
     tip.hidden = false; fill(k);
@@ -447,10 +449,11 @@ function daily(stats) {
   });
   svg.addEventListener('pointerdown', (e) => { touch = e.pointerType === 'touch'; });
   hideChartTip = () => show(-1);
+  const again = pts.findIndex((p) => p.day === openDay); if (openDay && again >= 0) show(again);  // fresh numbers came in while a day's popover was open: keep it open
   if (canPick) svg.classList.add('pick');
 }
 // Where one day's visitors were from: countries, with states/regions for the busiest few (fetched once per day, on demand)
-let hideChartTip = () => {};
+let hideChartTip = () => {}, openDay = '';
 const utcStart = (d) => new Date(Date.parse(d + 'T00:00:00Z')).toLocaleTimeString('en-US', { timeZone: HOME_TZ, hour: 'numeric' });  // when a UTC day starts in Mountain Time
 document.addEventListener('pointerdown', (e) => { if (!$('daily').contains(e.target)) hideChartTip(); });  // tapping elsewhere closes the popover
 const placesCache = new Map(), placesWait = new Map();
@@ -511,22 +514,26 @@ async function allHits(r, get) {
 const fromStats = (j, name = (s) => esc(s.name || 'Unknown')) => (j.stats || []).map((s) => ({ ...s, html: name(s) }));
 
 // Shows the numbers saved from the last visit right away (if this browser has them), then fetches fresh ones
+const savedCards = new Set();  // cards the saved numbers filled in on this load
 async function load(onlyFresh) {
+  savedCards.clear();
   if (!onlyFresh) await loadFrom(true);
   return loadFrom(false);
 }
 async function loadFrom(fromSaved) {
   const my = ++run, r = range(), dr = dayRange(), get = fromSaved ? (p, q) => api(p, q, { from: 'saved' }) : api;
   if (tz === '') {
-    try { const me = await api('me', {}, { from: fromSaved ? 'saved' : '' }); tz = String(me.user.settings.timezone || '').split('@').pop() || 'UTC'; }
+    try { const me = await api('me', {}, { from: fromSaved ? 'saved' : 'either' }); tz = String(me.user.settings.timezone || '').split('@').pop() || 'UTC'; }  // time zone: saved copy is fine, it hardly ever changes
     catch (e) { if (fromSaved) return; tz = 'UTC'; }
   }
   if (!fromSaved) { $('loading').hidden = $('dash').hidden === false; $('dashErr').hidden = true; $('refresh').classList.add('busy'); }
   try {
-    const pages = ['locations', 'toprefs', 'sizes', 'browsers', 'systems', 'languages'];
-    const [total, hits, ...got] = await Promise.all([get('stats/total', r), allHits(r, get), ...pages.map((page) => get('stats/' + page, { ...(page === 'toprefs' ? r : dr), limit: 100 }))]);
+    // everything is asked for at once (the pacing above spaces it out), and each card is filled as soon as its own answer comes
+    const pTotal = get('stats/total', r), pHits = allHits(r, get);
+    const lists = Object.fromEntries(['locations', 'toprefs', 'sizes', 'browsers', 'systems', 'languages'].map((page) => [page, get('stats/' + page, { ...(page === 'toprefs' ? r : dr), limit: 100 })]));
+    Object.values(lists).forEach((p) => p.catch(() => {}));
+    const [total, hits] = await Promise.all([pTotal, pHits]);
     if (my !== run) return;
-    const lists = Object.fromEntries(pages.map((p, i) => [p, got[i]]));
     const ev = hits.filter((h) => h.event), byPrefix = (p) => ev.filter((h) => h.path.startsWith(p));
     $('dash').hidden = false; $('foot').hidden = false; $('ranges').hidden = false; $('setup').hidden = true;  // shown first so the chart can measure itself
     const perDay = homeDays(total.stats || []);
@@ -538,30 +545,37 @@ async function loadFrom(fromSaved) {
     placesCache.clear(); lastDaily = perDay; daily(lastDaily);
     // from: 'saved' while showing saved numbers, '' to ask GoatCounter afresh, 'either' when a country is tapped later
     const regionsOf = async (row, from = 'either') => fromStats(await api('stats/locations/' + encodeURIComponent(row.id), { ...dr, limit: 100 }, { from }), (s) => esc(s.name || 'Unknown region'));
-    rank($('locations'), fromStats(lists.locations), { click: regionsOf });
-    $('regions').innerHTML = '<p class="empty">Loading…</p>';
+    const card = (page, id, show) => lists[page].then((j) => { if (my === run) { show(j); if (fromSaved) savedCards.add(id); } }, (e) => {
+      if (my === run && !fromSaved && !(e instanceof Miss)) $(id).innerHTML = '<p class="empty">Could not load this list. Tap Refresh to try again.</p>';
+    });
+    if (!fromSaved) ['locations', 'regions', 'toprefs', 'sizes', 'browsers', 'systems', 'languages'].forEach((id) => { if (!savedCards.has(id)) $(id).innerHTML = '<p class="empty">Loading…</p>'; });
     rank($('features'), ev.filter((h) => !/^(church|bible-place|language)\//.test(h.path)).map((h) => ({ count: h.count, html: featureName(h.path), tip: h.path })));
-    $('churches').innerHTML = '<p class="empty">Loading…</p>';
+    if (!$('churches').innerHTML.trim()) $('churches').innerHTML = '<p class="empty">Loading…</p>';
     churchRows(byPrefix('church/')).then((rows) => { if (my === run) rank($('churches'), rows); });
     rank($('bible'), byPrefix('bible-place/').map((h) => ({ count: h.count, html: esc(h.path.slice(12)) })));
     rank($('sitelangs'), byPrefix('language/').map((h) => ({ count: h.count, html: esc(langName(h.path.slice(9))) })));
-    rank($('toprefs'), fromStats(lists.toprefs, (s) => esc(s.name || '(direct or unknown)')));
-    rank($('sizes'), fromStats(lists.sizes, (s) => esc(SIZES[s.id] || s.name || 'Unknown')));
-    rank($('browsers'), fromStats(lists.browsers));
-    rank($('systems'), fromStats(lists.systems));
-    rank($('languages'), fromStats(lists.languages));
-    // GoatCounter gives regions one country at a time, so gather them for the five busiest countries
-    const top = (lists.locations.stats || []).filter((c) => c.count > 0 && c.id).sort((a, b) => b.count - a.count).slice(0, 5), regions = [];
-    await Promise.all(top.map(async (c) => {
-      try { (await regionsOf(c, fromSaved ? 'saved' : '')).forEach((x) => regions.push({ ...x, html: x.html + `<small>${esc(c.name || c.id)}</small>` })); } catch (e) {}
-    }));
+    const regionsCard = lists.locations.then(async (loc) => {
+      if (my !== run) return;
+      rank($('locations'), fromStats(loc), { click: regionsOf }); if (fromSaved) savedCards.add('locations');
+      // GoatCounter gives regions one country at a time, so gather them for the five busiest countries
+      const top = (loc.stats || []).filter((c) => c.count > 0 && c.id).sort((a, b) => b.count - a.count).slice(0, 5), regions = [];
+      await Promise.all(top.map(async (c) => {
+        try { (await regionsOf(c, fromSaved ? 'saved' : '')).forEach((x) => regions.push({ ...x, html: x.html + `<small>${esc(c.name || c.id)}</small>` })); } catch (e) {}
+      }));
+      if (my === run && (regions.length || !fromSaved)) { rank($('regions'), regions); if (fromSaved) savedCards.add('regions'); }
+    }, (e) => { if (my === run && !fromSaved && !(e instanceof Miss)) $('locations').innerHTML = $('regions').innerHTML = '<p class="empty">Could not load this list. Tap Refresh to try again.</p>'; });
+    await Promise.all([regionsCard,
+      card('toprefs', 'toprefs', (j) => rank($('toprefs'), fromStats(j, (s) => esc(s.name || '(direct or unknown)')))),
+      card('sizes', 'sizes', (j) => rank($('sizes'), fromStats(j, (s) => esc(SIZES[s.id] || s.name || 'Unknown')))),
+      card('browsers', 'browsers', (j) => rank($('browsers'), fromStats(j))),
+      card('systems', 'systems', (j) => rank($('systems'), fromStats(j))),
+      card('languages', 'languages', (j) => rank($('languages'), fromStats(j)))]);
     if (my !== run) return;
-    regions.sort((a, b) => b.count - a.count);
-    rank($('regions'), regions);
     if (!fromSaved) prefetchPlaces();
     const t = (ms) => new Date(ms).toLocaleTimeString('en-US', { timeZone: HOME_TZ, hour: 'numeric', minute: '2-digit' }), utcMid = Date.parse(ymd(Date.now()) + 'T00:00:00Z');
     $('updated').textContent = (fromSaved ? 'Showing the numbers saved on your last visit while fresh ones load' : 'Updated ' + t(Date.now()) + ' Mountain Time') + ' · Each day runs midnight to midnight Mountain Time. Countries, regions, screen sizes, browsers, systems and languages are filed by GoatCounter in whole UTC days, so those cards run ' + t(utcMid) + ' to ' + t(utcMid) + ' Mountain Time.';
   } catch (e) {
+    if (fromSaved && !(e instanceof Miss)) console.warn('saved numbers could not be shown', e);
     if (my !== run || fromSaved) return;  // nothing saved yet for this range: just wait for the fresh numbers
     console.error('GoatCounter', e.status || '', e.message, e.detail || '');
     const why = e.status ? ` (GoatCounter said: ${e.status}${e.detail ? ' ' + e.detail : ''})` : '';
