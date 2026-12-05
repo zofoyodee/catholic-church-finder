@@ -55,7 +55,7 @@ h1 { margin: 0; font: 600 26px/1.1 var(--font-display); letter-spacing: 0.06em; 
 .chart .ax { fill: var(--ink-faint); font: 11px var(--font-data); }
 .tip { position: absolute; pointer-events: none; background: #050912; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; white-space: nowrap; transform: translate(-50%, -100%); margin-top: -8px; box-shadow: 0 6px 24px #0008; }
 .tip b { font: 500 14px var(--font-data); display: block; }
-.tip { z-index: 5; min-width: 150px; max-width: min(280px, 90vw); }
+.tip { z-index: 5; min-width: 150px; max-width: min(280px, 90vw); max-height: calc(100vh - 16px); overflow: hidden; }
 .tip .pl { list-style: none; margin: 6px 0 0; padding: 6px 0 0; border-top: 1px solid var(--line); }
 .tip .pl li { display: flex; justify-content: space-between; gap: 14px; line-height: 1.5; }
 .tip .pl li span { overflow: hidden; text-overflow: ellipsis; }
@@ -366,9 +366,17 @@ function daily(stats) {
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Visitors per day">${g}${bars}${hits}</svg><div class="tip" hidden></div>`;
   const tip = el.querySelector('.tip'), svg = el.querySelector('svg'), canPick = pts.length > 1;
   let cur = -1, touch = false;
-  const place = (k) => {  // keep the popover inside the chart, above the bar
-    const w = tip.offsetWidth || 160, cx = L + (k + 0.5) * bw;
-    tip.style.left = Math.min(Math.max(cx, w / 2 + 4), el.clientWidth - w / 2 - 4) + 'px'; tip.style.top = y(pts[k].n) + 'px';
+  const place = (k) => {  // above the bar if it fits on screen, else beside it, always kept inside the window
+    const w = tip.offsetWidth || 160, h = tip.offsetHeight, cx = L + (k + 0.5) * bw, bt = y(pts[k].n), box = el.getBoundingClientRect();
+    const fitY = (t) => Math.max(8 - box.top, Math.min(t, innerHeight - 8 - box.top - h));  // chart-relative top that stays on screen
+    let left, top;
+    if (box.top + bt - 8 - h >= 8) { left = Math.min(Math.max(cx - w / 2, 4), el.clientWidth - w - 4); top = bt - 8 - h; }
+    else {
+      const right = cx + bw / 2 + 8, leftSide = cx - bw / 2 - 8 - w;
+      left = right + w <= el.clientWidth ? right : leftSide >= 0 ? leftSide : Math.min(Math.max(cx - w / 2, 4), el.clientWidth - w - 4);
+      top = fitY(bt);
+    }
+    tip.style.transform = 'none'; tip.style.marginTop = '0'; tip.style.left = left + 'px'; tip.style.top = top + 'px';
   };
   const fill = (k) => {
     const p = pts[k], when = new Date(p.day + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
