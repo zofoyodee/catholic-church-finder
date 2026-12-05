@@ -169,19 +169,23 @@ const dayName = (d, opt = { weekday: 'short', month: 'short', day: 'numeric' }) 
 const code = () => store.get(CODE) || DEFAULT_CODE;
 const base = () => 'https://' + code() + '.goatcounter.com';
 
-// GoatCounter allows 4 API calls a second. Calls go out side by side, up to 4 in any 1.1 seconds, instead of
-// one after another. Pointing at a chart day jumps the line ('hi'); fetching other days ahead of time waits for the rest ('bg').
+// GoatCounter allows 4 API calls a second, and its "too many" answer can't be read by the page (it shows as
+// "Failed to fetch"). So calls go out at most 2 at a time and 3 in any 1.2 seconds, and if one is turned away
+// every call pauses for a moment before it is tried again. Pointing at a chart day jumps the line ('hi'); fetching other days ahead of time waits for the rest ('bg').
 const sent = [], lanes = { hi: [], mid: [], bg: [] };
-let pumpT = 0;
+let pumpT = 0, busy = 0, holdUntil = 0;
 function pump() {
   clearTimeout(pumpT);
   for (;;) {
     const lane = lanes.hi.length ? lanes.hi : lanes.mid.length ? lanes.mid : lanes.bg;
-    if (!lane.length) return;
+    if (!lane.length || busy >= 2) return;
     const now = Date.now();
-    while (sent.length && now - sent[0] >= 1100) sent.shift();
-    if (sent.length >= 4) { pumpT = setTimeout(pump, 1100 - (now - sent[0]) + 5); return; }
-    sent.push(now); const j = lane.shift(); call(j.u).then(j.res, j.rej);
+    if (now < holdUntil) { pumpT = setTimeout(pump, holdUntil - now + 5); return; }
+    while (sent.length && now - sent[0] >= 1200) sent.shift();
+    if (sent.length >= 3) { pumpT = setTimeout(pump, 1200 - (now - sent[0]) + 5); return; }
+    sent.push(now); busy++;
+    const j = lane.shift();
+    call(j.u).then(j.res, j.rej).finally(() => { busy--; pump(); });
   }
 }
 // Answers are also saved in this browser, so the page can show the last numbers at once while fresh ones load
@@ -215,8 +219,11 @@ async function call(u) {
   for (let tries = 0; ; tries++) {
     let res;
     try { res = await fetch(u, { headers: { Authorization: 'Bearer ' + store.get(KEY) } }); }
-    catch (err) { const e = new Error('blocked'); e.detail = String(err && err.message || err); throw e; }  // no answer at all: offline, or a blocker stopped it
-    if (res.status === 429 && tries < 3) { await new Promise((r) => setTimeout(r, 2000 * (tries + 1))); continue; }
+    catch (err) {  // no readable answer: GoatCounter's "too many calls", offline, or a blocker. Wait and try again a few times.
+      if (tries < 4) { const wait = 1500 * (tries + 1); holdUntil = Math.max(holdUntil, Date.now() + wait); await new Promise((r) => setTimeout(r, wait)); continue; }
+      const e = new Error('blocked'); e.detail = String(err && err.message || err); throw e;
+    }
+    if (res.status === 429 && tries < 4) { const wait = 2000 * (tries + 1); holdUntil = Math.max(holdUntil, Date.now() + wait); await new Promise((r) => setTimeout(r, wait)); continue; }
     if (!res.ok) {
       let msg = ''; try { const j = await res.json(); msg = j.error || (j.errors && JSON.stringify(j.errors)) || ''; } catch (err) {}
       const e = new Error(res.status === 401 || res.status === 403 ? 'key' : 'http'); e.status = res.status; e.detail = msg; throw e;
