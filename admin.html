@@ -55,6 +55,13 @@ h1 { margin: 0; font: 600 26px/1.1 var(--font-display); letter-spacing: 0.06em; 
 .chart .ax { fill: var(--ink-faint); font: 11px var(--font-data); }
 .tip { position: absolute; pointer-events: none; background: #050912; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; white-space: nowrap; transform: translate(-50%, -100%); margin-top: -8px; box-shadow: 0 6px 24px #0008; }
 .tip b { font: 500 14px var(--font-data); display: block; }
+.tip { z-index: 5; min-width: 150px; max-width: min(280px, 90vw); }
+.tip .pl { list-style: none; margin: 6px 0 0; padding: 6px 0 0; border-top: 1px solid var(--line); }
+.tip .pl li { display: flex; justify-content: space-between; gap: 14px; line-height: 1.5; }
+.tip .pl li span { overflow: hidden; text-overflow: ellipsis; }
+.tip .pl li.r { color: var(--ink-soft); padding-left: 12px; font-size: 11px; }
+.tip .pl li b { font: 500 12px var(--font-data); display: inline; }
+.tip .tn { color: var(--ink-faint); font-size: 11px; white-space: normal; margin-top: 4px; }
 /* ranked lists: a bar behind each row, the number in text ink beside it */
 ol.rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 ol.rank li { position: relative; display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; padding: 5px 8px; border-radius: 6px; background: var(--track); overflow: hidden; }
@@ -125,7 +132,7 @@ ol.rank ol.rank { grid-column: 1 / -1; margin: 4px 0 2px 12px; }
     <div class="tiles" id="tiles"></div>
     <section class="panel">
       <h2 id="dailyTitle">Visitors per Day</h2>
-      <p class="hint" id="dailyHint">Unique visitors each day. Tap a day to see where that day's visitors were from.</p>
+      <p class="hint" id="dailyHint">Unique visitors each day. Point at a day (or tap it on a phone) to see where its visitors were from; click it, or tap it again, to see that whole day.</p>
       <div class="chart" id="daily"></div>
     </section>
     <div class="grid">
@@ -357,17 +364,65 @@ function daily(stats) {
   }).join('');
   const hits = pts.map((p, k) => `<rect data-k="${k}" x="${L + k * bw}" y="${T}" width="${bw}" height="${H - T - B}" fill="transparent"/>`).join('');
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Visitors per day">${g}${bars}${hits}</svg><div class="tip" hidden></div>`;
-  const tip = el.querySelector('.tip'), svg = el.querySelector('svg');
+  const tip = el.querySelector('.tip'), svg = el.querySelector('svg'), canPick = pts.length > 1;
+  let cur = -1, touch = false;
+  const place = (k) => {  // keep the popover inside the chart, above the bar
+    const w = tip.offsetWidth || 160, cx = L + (k + 0.5) * bw;
+    tip.style.left = Math.min(Math.max(cx, w / 2 + 4), el.clientWidth - w / 2 - 4) + 'px'; tip.style.top = y(pts[k].n) + 'px';
+  };
+  const fill = (k) => {
+    const p = pts[k], when = new Date(p.day + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    const pl = placesCache.get(p.day), list = !p.n ? '' : !pl ? '<div class="tn">Loading places…</div>'
+      : pl.err ? '<div class="tn">Could not load places.</div>'
+      : !pl.rows.length ? '<div class="tn">No places recorded.</div>'
+      : '<ul class="pl">' + pl.rows.map((c) => `<li><span>${esc(c.name)}</span><b>${num(c.count)}</b></li>` + (c.regions || []).map((r) => `<li class="r"><span>${esc(r.name)}</span><b>${num(r.count)}</b></li>`).join('')).join('') + '</ul>'
+        + (pl.more ? `<div class="tn">and ${num(pl.more)} more ${pl.more === 1 ? 'country' : 'countries'}</div>` : '')
+        + `<div class="tn">Places come from GoatCounter's UTC day (${utcStart(p.day)} the day before to ${utcStart(p.day)} Mountain), so they can differ a little from the bar.</div>`;
+    const act = canPick && p.n ? `<div class="tn">${touch ? 'Tap again' : 'Click'} to see this whole day.</div>` : '';
+    tip.innerHTML = `<b>${num(p.n)}</b>${when}${list}${act}`;
+    place(k);
+  };
   const show = (k) => {
+    cur = k;
     svg.querySelectorAll('path.b').forEach((b) => b.setAttribute('fill', +b.dataset.k === k ? 'var(--gold-soft)' : 'var(--bar)'));
     if (k < 0) { tip.hidden = true; return; }
-    const p = pts[k]; tip.hidden = false;
-    tip.innerHTML = `<b>${num(p.n)}</b>${new Date(p.day + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`;
-    tip.style.left = Math.min(Math.max(L + (k + 0.5) * bw, 60), W - 60) + 'px'; tip.style.top = y(p.n) + 'px';
+    tip.hidden = false; fill(k);
+    if (pts[k].n && !placesCache.has(pts[k].day)) setTimeout(() => { if (cur === k) dayPlaces(pts[k].day, () => { if (cur === k) fill(k); }); }, 200);  // wait a moment so sweeping across bars doesn't fetch every day
   };
-  svg.addEventListener('pointermove', (e) => { const r = e.target.closest('[data-k]'); show(r ? +r.dataset.k : -1); });
-  svg.addEventListener('pointerleave', () => show(-1));
-  if (pts.length > 1) { svg.classList.add('pick'); svg.addEventListener('click', (e) => { const r = e.target.closest('[data-k]'); if (r && pts[+r.dataset.k].n) { pick = pts[+r.dataset.k].day; scrollTo({ top: 0, behavior: 'smooth' }); load(); } }); }
+  svg.addEventListener('pointermove', (e) => { if (e.pointerType === 'touch') return; touch = false; const r = e.target.closest('[data-k]'); const k = r ? +r.dataset.k : -1; if (k !== cur) show(k); });
+  svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') show(-1); });
+  svg.addEventListener('click', (e) => {
+    const r = e.target.closest('[data-k]'); if (!r) return;
+    const k = +r.dataset.k;
+    if (touch && k !== cur) { show(k); return; }  // phones: first tap shows the places, a second tap opens the day
+    if (canPick && pts[k].n) { pick = pts[k].day; scrollTo({ top: 0, behavior: 'smooth' }); load(); }
+  });
+  svg.addEventListener('pointerdown', (e) => { touch = e.pointerType === 'touch'; });
+  hideChartTip = () => show(-1);
+  if (canPick) svg.classList.add('pick');
+}
+// Where one day's visitors were from: countries, with states/regions for the busiest few (fetched once per day, on demand)
+let hideChartTip = () => {};
+const utcStart = (d) => new Date(Date.parse(d + 'T00:00:00Z')).toLocaleTimeString('en-US', { timeZone: HOME_TZ, hour: 'numeric' });  // when a UTC day starts in Mountain Time
+document.addEventListener('pointerdown', (e) => { if (!$('daily').contains(e.target)) hideChartTip(); });  // tapping elsewhere closes the popover
+const placesCache = new Map(), placesWait = new Map();
+function dayPlaces(d, done) {
+  if (placesWait.has(d)) { placesWait.get(d).push(done); return; }
+  placesWait.set(d, [done]);
+  const finish = (v) => { placesCache.set(d, v); (placesWait.get(d) || []).forEach((f) => f()); placesWait.delete(d); };
+  setTimeout(async () => {
+    const q = { start: d + 'T12:00:00Z', end: d + 'T13:00:00Z', limit: 100 };
+    try {
+      const all = (await api('stats/locations', q)).stats || [];
+      const rows = all.filter((c) => c.count > 0).sort((a, b) => b.count - a.count).map((c) => ({ id: c.id, name: c.name || ccEn(c.id) || 'Unknown', count: c.count }));
+      const shown = rows.slice(0, 8), v = { rows: shown, more: rows.length - shown.length };
+      for (const c of shown.slice(0, 4)) {  // regions only for the busiest four, to stay within GoatCounter's rate limit
+        if (!c.id) continue;
+        try { c.regions = ((await api('stats/locations/' + encodeURIComponent(c.id), { ...q, limit: 5 })).stats || []).filter((x) => x.count > 0 && x.name).sort((a, b) => b.count - a.count).slice(0, 4).map((x) => ({ name: x.name, count: x.count })); } catch (e) {}
+      }
+      finish(v);
+    } catch (e) { finish({ err: true }); }
+  }, 0);
 }
 function niceStep(max) { const raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))); return [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw) || 1; }
 
@@ -419,7 +474,7 @@ async function load() {
     $('dailyHint').hidden = !!pick || days === 1;
     $('picked').hidden = !pick;
     if (pick) { $('pickedText').textContent = 'Showing only ' + dayName(pick, { weekday: 'long', month: 'long', day: 'numeric' }); $('unpick').textContent = 'Back to ' + $('ranges').querySelector('[aria-pressed="true"]').textContent; }
-    lastDaily = perDay; daily(lastDaily);
+    placesCache.clear(); lastDaily = perDay; daily(lastDaily);
     const regionsOf = async (row) => fromStats(await api('stats/locations/' + encodeURIComponent(row.id), { ...dr, limit: 100 }), (s) => esc(s.name || 'Unknown region'));
     rank($('locations'), fromStats(lists.locations), { click: regionsOf });
     $('regions').innerHTML = '<p class="empty">Loading…</p>';
